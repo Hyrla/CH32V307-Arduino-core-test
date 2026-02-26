@@ -5,7 +5,12 @@
 #include "ch32v30x_rcc.h"
 #include "ch32v30x_gpio.h"
 
+// Global instance
 TwoWire Wire;
+
+// Default timeout values
+#define DEFAULT_TIMEOUT_MS 1000
+#define TIMEOUT_100KHZ_10BYTES (10 * 10 * 1000 / 100) // ~10ms for 10 bytes at 100kHz
 
 static void i2c_init_pins(uint8_t sda, uint8_t scl)
 {
@@ -20,13 +25,18 @@ TwoWire::TwoWire()
     txBufferIndex = txBufferLength = 0;
     transmitting = 0;
     i2c_addr = 0;
+    i2c_slave_addr = 0;
     sdaPin = PIN_WIRE_SDA;
     sclPin = PIN_WIRE_SCL;
+    i2c_timeout = DEFAULT_TIMEOUT_MS;
+    lastError = I2C_ERROR_OK;
+    user_onReceive = NULL;
+    user_onRequest = NULL;
 }
 
 void TwoWire::begin()
 {
-    begin(sdaPin, sclPin);
+    begin(PIN_WIRE_SDA, PIN_WIRE_SCL);
 }
 
 void TwoWire::begin(uint8_t sda, uint8_t scl)
@@ -54,31 +64,73 @@ void TwoWire::begin(uint8_t sda, uint8_t scl)
     I2C_InitStructure.I2C_Ack = I2C_Ack_Enable;
     I2C_InitStructure.I2C_AcknowledgedAddress = I2C_AcknowledgedAddress_7bit;
     I2C_Init(I2C1, &I2C_InitStructure);
+
+    I2C_Cmd(I2C1, ENABLE);
+    lastError = I2C_ERROR_OK;
+    transmitting = 0;
 }
 
 void TwoWire::begin(uint8_t address)
 {
-    begin();
-    // slave not supported yet
+    i2c_slave_addr = address;
+    begin(PIN_WIRE_SDA, PIN_WIRE_SCL);
+    // Enable slave mode: set own address
+    I2C_OwnAddress1Config(I2C1, (address << 1), I2C_OwnAddress1_7bit);
 }
 
 void TwoWire::begin(uint8_t address, uint8_t sda, uint8_t scl)
 {
+    i2c_slave_addr = address;
     begin(sda, scl);
-    // slave address ignored
+    // Enable slave mode: set own address
+    I2C_OwnAddress1Config(I2C1, (address << 1), I2C_OwnAddress1_7bit);
 }
 
 void TwoWire::setClock(uint32_t frequency)
 {
-    // Reinitialize I2C peripheral with new clock speed
     I2C_InitTypeDef I2C_InitStructure;
     I2C_InitStructure.I2C_ClockSpeed = frequency;
     I2C_InitStructure.I2C_Mode = I2C_Mode_I2C;
     I2C_InitStructure.I2C_DutyCycle = I2C_DutyCycle_2;
-    I2C_InitStructure.I2C_OwnAddress1 = 0x00;
+    I2C_InitStructure.I2C_OwnAddress1 = (i2c_slave_addr << 1);
     I2C_InitStructure.I2C_Ack = I2C_Ack_Enable;
     I2C_InitStructure.I2C_AcknowledgedAddress = I2C_AcknowledgedAddress_7bit;
     I2C_Init(I2C1, &I2C_InitStructure);
+}
+
+void TwoWire::setTimeout(uint16_t timeout)
+{
+    i2c_timeout = timeout;
+}
+
+uint8_t TwoWire::i2c_wait_event(uint32_t event)
+{
+    uint32_t timeout_count = 0;
+    uint32_t max_timeout;
+
+    if (i2c_timeout == 0)
+    {
+        max_timeout = 0xFFFFFFFF; // no timeout
+    }
+    else
+    {
+        max_timeout = 48000 * i2c_timeout; // ~1000 iterations per microsecond at 48MHz
+    }
+
+    while (!I2C_CheckEvent(I2C1, event))
+    {
+        if (timeout_count++ > max_timeout)
+        {
+            lastError = I2C_ERROR_TIMEOUT;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void TwoWire::i2c_stop(void)
+{
+    I2C_GenerateSTOP(I2C1, ENABLE);
 }
 
 void TwoWire::beginTransmission(uint8_t address)
@@ -86,6 +138,7 @@ void TwoWire::beginTransmission(uint8_t address)
     txBufferIndex = txBufferLength = 0;
     transmitting = 1;
     i2c_addr = address;
+    lastError = I2C_ERROR_OK;
 }
 
 uint8_t TwoWire::endTransmission(void)
@@ -98,29 +151,58 @@ uint8_t TwoWire::endTransmission(uint8_t sendStop)
     if (txBufferLength == 0)
     {
         if (sendStop)
-            I2C_GenerateSTOP(I2C1, ENABLE);
+            i2c_stop();
         transmitting = 0;
-        return 0;
+        return lastError;
     }
 
+    if (txBufferLength > BUFFER_LENGTH)
+    {
+        lastError = I2C_ERROR_ADDR;
+        transmitting = 0;
+        return I2C_ERROR_ADDR;
+    }
+
+    // Generate START condition
     I2C_GenerateSTART(I2C1, ENABLE);
-    while (!I2C_CheckEvent(I2C1, I2C_EVENT_MASTER_MODE_SELECT))
-        ;
+    if (!i2c_wait_event(I2C_EVENT_MASTER_MODE_SELECT))
+    {
+        lastError = I2C_ERROR_TIMEOUT;
+        transmitting = 0;
+        return I2C_ERROR_TIMEOUT;
+    }
+
+    // Send slave address in write mode
     I2C_Send7bitAddress(I2C1, i2c_addr << 1, I2C_Direction_Transmitter);
-    while (!I2C_CheckEvent(I2C1, I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED))
-        ;
+    if (!i2c_wait_event(I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED))
+    {
+        lastError = I2C_ERROR_NACK;
+        transmitting = 0;
+        return I2C_ERROR_NACK;
+    }
+
+    // Send all bytes
     for (uint8_t i = 0; i < txBufferLength; i++)
     {
         I2C_SendData(I2C1, txBuffer[i]);
-        while (!I2C_CheckEvent(I2C1, I2C_EVENT_MASTER_BYTE_TRANSMITTING))
-            ;
+        if (!i2c_wait_event(I2C_EVENT_MASTER_BYTE_TRANSMITTED))
+        {
+            lastError = I2C_ERROR_DATA;
+            transmitting = 0;
+            if (sendStop)
+                i2c_stop();
+            return I2C_ERROR_DATA;
+        }
     }
+
     if (sendStop)
     {
-        I2C_GenerateSTOP(I2C1, ENABLE);
+        i2c_stop();
     }
+
     transmitting = 0;
-    return 0; // success
+    lastError = I2C_ERROR_OK;
+    return I2C_ERROR_OK;
 }
 
 size_t TwoWire::write(uint8_t data)
@@ -145,37 +227,72 @@ size_t TwoWire::write(const uint8_t *data, size_t quantity)
     return written;
 }
 
-uint8_t TwoWire::requestFrom(uint8_t address, size_t quantity, uint8_t sendStop)
+size_t TwoWire::requestFrom(uint8_t address, size_t quantity)
+{
+    return requestFrom(address, quantity, true);
+}
+
+size_t TwoWire::requestFrom(uint8_t address, size_t quantity, uint8_t sendStop)
 {
     if (quantity > BUFFER_LENGTH)
         quantity = BUFFER_LENGTH;
+
     rxBufferIndex = 0;
     rxBufferLength = 0;
+    lastError = I2C_ERROR_OK;
 
+    // Generate START condition
     I2C_GenerateSTART(I2C1, ENABLE);
-    while (!I2C_CheckEvent(I2C1, I2C_EVENT_MASTER_MODE_SELECT))
-        ;
-    I2C_Send7bitAddress(I2C1, address << 1, I2C_Direction_Receiver);
-    while (!I2C_CheckEvent(I2C1, I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED))
-        ;
+    if (!i2c_wait_event(I2C_EVENT_MASTER_MODE_SELECT))
+    {
+        lastError = I2C_ERROR_TIMEOUT;
+        return 0;
+    }
 
+    // Send slave address in read mode
+    I2C_Send7bitAddress(I2C1, address << 1, I2C_Direction_Receiver);
+    if (!i2c_wait_event(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED))
+    {
+        lastError = I2C_ERROR_NACK;
+        return 0;
+    }
+
+    // Receive bytes
     for (size_t i = 0; i < quantity; i++)
     {
         if (i == (quantity - 1))
         {
+            // Last byte: send NACK before reading
             if (sendStop)
                 I2C_AcknowledgeConfig(I2C1, DISABLE);
         }
-        while (!I2C_CheckEvent(I2C1, I2C_EVENT_MASTER_BYTE_RECEIVED))
-            ;
+
+        if (!i2c_wait_event(I2C_EVENT_MASTER_BYTE_RECEIVED))
+        {
+            lastError = I2C_ERROR_TIMEOUT;
+            if (sendStop)
+                i2c_stop();
+            return rxBufferLength;
+        }
+
         rxBuffer[rxBufferLength++] = I2C_ReceiveData(I2C1);
     }
+
     if (sendStop)
     {
-        I2C_GenerateSTOP(I2C1, ENABLE);
-        I2C_AcknowledgeConfig(I2C1, ENABLE);
+        i2c_stop();
+        I2C_AcknowledgeConfig(I2C1, ENABLE); // Re-enable ACK for next transaction
     }
+
     return rxBufferLength;
+}
+
+// 10-bit address variant (for compatibility)
+size_t TwoWire::requestFrom(uint8_t address, size_t quantity, uint32_t iaddress, uint8_t isize, uint8_t sendStop)
+{
+    // For now, redirect to standard requestFrom
+    // Full 10-bit support can be added later if needed
+    return requestFrom(address, quantity, sendStop);
 }
 
 int TwoWire::available(void)
@@ -197,8 +314,39 @@ int TwoWire::peek(void)
     return -1;
 }
 
-// Stream overrides
+void TwoWire::flush(void)
+{
+    // If transmitting and data in buffer, send it
+    if (transmitting && txBufferLength > 0)
+    {
+        endTransmission(false); // Send without STOP
+    }
+}
+
 int TwoWire::availableForWrite(void)
 {
     return BUFFER_LENGTH - txBufferLength;
+}
+
+void TwoWire::onReceive(void (*function)(int))
+{
+    user_onReceive = function;
+}
+
+void TwoWire::onRequest(void (*function)(void))
+{
+    user_onRequest = function;
+}
+
+uint8_t TwoWire::status(void)
+{
+    uint32_t i2c_status = I2C1->STAR1;
+
+    if (i2c_status & I2C_FLAG_BUSY)
+        return 1; // Bus busy
+    if (transmitting)
+        return 2; // Transmitting
+    if (rxBufferLength > 0 && rxBufferIndex < rxBufferLength)
+        return 3; // Data available to read
+    return 0;     // Idle
 }
