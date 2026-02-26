@@ -32,6 +32,59 @@ TwoWire::TwoWire()
     lastError = I2C_ERROR_OK;
     user_onReceive = NULL;
     user_onRequest = NULL;
+    nonStop = false;
+    // allocate default buffers
+    buffer_capacity = BUFFER_LENGTH;
+    rxBuffer = (uint8_t *)malloc(buffer_capacity);
+    txBuffer = (uint8_t *)malloc(buffer_capacity);
+    i2c_frequency = I2C_100KHZ;
+}
+
+void TwoWire::end()
+{
+    // disable I2C peripheral
+    I2C_Cmd(I2C1, DISABLE);
+
+    // free buffers
+    if (rxBuffer)
+    {
+        free(rxBuffer);
+        rxBuffer = NULL;
+    }
+    if (txBuffer)
+    {
+        free(txBuffer);
+        txBuffer = NULL;
+    }
+    buffer_capacity = 0;
+}
+
+uint32_t TwoWire::getClock(void)
+{
+    return i2c_frequency;
+}
+
+bool TwoWire::setBufferSize(size_t newSize)
+{
+    if (newSize == 0)
+        return false;
+
+    uint8_t *newRx = (uint8_t *)realloc(rxBuffer, newSize);
+    if (!newRx)
+        return false;
+    rxBuffer = newRx;
+
+    uint8_t *newTx = (uint8_t *)realloc(txBuffer, newSize);
+    if (!newTx)
+        return false;
+    txBuffer = newTx;
+
+    buffer_capacity = newSize;
+    if (rxBufferIndex >= (int)buffer_capacity)
+        rxBufferIndex = 0, rxBufferLength = 0;
+    if (txBufferIndex >= (int)buffer_capacity)
+        txBufferIndex = 0, txBufferLength = 0;
+    return true;
 }
 
 void TwoWire::begin()
@@ -96,6 +149,7 @@ void TwoWire::setClock(uint32_t frequency)
     I2C_InitStructure.I2C_Ack = I2C_Ack_Enable;
     I2C_InitStructure.I2C_AcknowledgedAddress = I2C_AcknowledgedAddress_7bit;
     I2C_Init(I2C1, &I2C_InitStructure);
+    i2c_frequency = frequency;
 }
 
 void TwoWire::setTimeout(uint16_t timeout)
@@ -152,11 +206,13 @@ uint8_t TwoWire::endTransmission(uint8_t sendStop)
     {
         if (sendStop)
             i2c_stop();
+        // No data to send — ensure nonStop is cleared
+        nonStop = false;
         transmitting = 0;
         return lastError;
     }
 
-    if (txBufferLength > BUFFER_LENGTH)
+    if (txBufferLength > buffer_capacity)
     {
         lastError = I2C_ERROR_ADDR;
         transmitting = 0;
@@ -198,6 +254,12 @@ uint8_t TwoWire::endTransmission(uint8_t sendStop)
     if (sendStop)
     {
         i2c_stop();
+        nonStop = false;
+    }
+    else
+    {
+        // Leave bus open for repeated START (combined write+read)
+        nonStop = true;
     }
 
     transmitting = 0;
@@ -209,7 +271,7 @@ size_t TwoWire::write(uint8_t data)
 {
     if (transmitting)
     {
-        if (txBufferLength >= BUFFER_LENGTH)
+        if (txBufferLength >= buffer_capacity)
             return 0;
         txBuffer[txBufferLength++] = data;
         return 1;
@@ -234,13 +296,72 @@ size_t TwoWire::requestFrom(uint8_t address, size_t quantity)
 
 size_t TwoWire::requestFrom(uint8_t address, size_t quantity, uint8_t sendStop)
 {
-    if (quantity > BUFFER_LENGTH)
-        quantity = BUFFER_LENGTH;
+    if (quantity > buffer_capacity)
+        quantity = buffer_capacity;
 
     rxBufferIndex = 0;
     rxBufferLength = 0;
     lastError = I2C_ERROR_OK;
 
+    // If a previous endTransmission(false) left the bus open, perform a repeated START
+    // to switch to receiver mode without issuing a STOP in between.
+    if (nonStop && (i2c_addr == address))
+    {
+        // Generate repeated START condition
+        I2C_GenerateSTART(I2C1, ENABLE);
+        if (!i2c_wait_event(I2C_EVENT_MASTER_MODE_SELECT))
+        {
+            lastError = I2C_ERROR_TIMEOUT;
+            nonStop = false;
+            // clear tx buffer since transaction is aborted
+            txBufferIndex = txBufferLength = 0;
+            return 0;
+        }
+
+        // Send slave address in read mode
+        I2C_Send7bitAddress(I2C1, address << 1, I2C_Direction_Receiver);
+        if (!i2c_wait_event(I2C_EVENT_MASTER_RECEIVER_MODE_SELECTED))
+        {
+            lastError = I2C_ERROR_NACK;
+            nonStop = false;
+            txBufferIndex = txBufferLength = 0;
+            return 0;
+        }
+
+        // Receive bytes (same as below)
+        for (size_t i = 0; i < quantity; i++)
+        {
+            if (i == (quantity - 1))
+            {
+                if (sendStop)
+                    I2C_AcknowledgeConfig(I2C1, DISABLE);
+            }
+
+            if (!i2c_wait_event(I2C_EVENT_MASTER_BYTE_RECEIVED))
+            {
+                lastError = I2C_ERROR_TIMEOUT;
+                if (sendStop)
+                    i2c_stop();
+                nonStop = false;
+                txBufferIndex = txBufferLength = 0;
+                return rxBufferLength;
+            }
+
+            rxBuffer[rxBufferLength++] = I2C_ReceiveData(I2C1);
+        }
+
+        if (sendStop)
+        {
+            i2c_stop();
+            I2C_AcknowledgeConfig(I2C1, ENABLE);
+        }
+
+        // Combined transaction complete; clear nonStop and tx buffer
+        nonStop = false;
+        txBufferIndex = txBufferLength = 0;
+
+        return rxBufferLength;
+    }
     // Generate START condition
     I2C_GenerateSTART(I2C1, ENABLE);
     if (!i2c_wait_event(I2C_EVENT_MASTER_MODE_SELECT))
@@ -325,7 +446,7 @@ void TwoWire::flush(void)
 
 int TwoWire::availableForWrite(void)
 {
-    return BUFFER_LENGTH - txBufferLength;
+    return (int)(buffer_capacity - txBufferLength);
 }
 
 void TwoWire::onReceive(void (*function)(int))

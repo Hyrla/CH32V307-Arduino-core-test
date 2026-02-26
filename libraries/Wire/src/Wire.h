@@ -33,6 +33,11 @@ public:
     void beginTransmission(uint8_t address);
     uint8_t endTransmission(void);
     uint8_t endTransmission(uint8_t sendStop);
+    void end();
+
+    // Configure buffer capacity for RX/TX (default BUFFER_LENGTH)
+    bool setBufferSize(size_t newSize);
+    uint32_t getClock(void);
 
     // requestFrom with optional sendStop parameter
     size_t requestFrom(uint8_t address, size_t quantity);
@@ -63,23 +68,26 @@ public:
     uint16_t getTimeout(void) { return i2c_timeout; }
 
 private:
-    uint8_t rxBuffer[BUFFER_LENGTH];
-    uint8_t rxBufferIndex;
-    uint8_t rxBufferLength;
+    uint8_t *rxBuffer;
+    size_t rxBufferIndex;
+    size_t rxBufferLength;
 
-    uint8_t txBuffer[BUFFER_LENGTH];
-    uint8_t txBufferIndex;
-    uint8_t txBufferLength;
+    uint8_t *txBuffer;
+    size_t txBufferIndex;
+    size_t txBufferLength;
+    size_t buffer_capacity;
 
     uint8_t transmitting;
     uint8_t i2c_addr;
     uint8_t i2c_slave_addr;
+    bool nonStop;
 
     uint8_t sdaPin;
     uint8_t sclPin;
 
-    uint16_t i2c_timeout; // timeout in milliseconds, default 1000
-    uint8_t lastError;    // last error code
+    uint16_t i2c_timeout;   // timeout in milliseconds, default 1000
+    uint8_t lastError;      // last error code
+    uint32_t i2c_frequency; // current I2C bus frequency
 
     // Slave mode callbacks
     void (*user_onReceive)(int);
